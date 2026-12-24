@@ -7,10 +7,12 @@ import torch.nn.functional as F
 from einops import rearrange
 
 import comfy.ldm.common_dit
+import comfy.model_prefetch
 import comfy.utils
 from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import optimized_attention_masked
+from comfy.patcher_extension import WrapperExecutor
 
 from .nag_math import guide_attention_tail, normalized_attention_guidance
 
@@ -43,9 +45,15 @@ def _nag_is_active(transformer_options: dict, state: Krea2NAGState) -> bool:
 
 
 def _raw_attention(attn, x, freqs, transformer_options, mask=None):
-    q = rearrange(attn.wq(x), "B L (H D) -> B H L D", H=attn.heads)
-    k = rearrange(attn.wk(x), "B L (H D) -> B H L D", H=attn.kvheads)
-    v = rearrange(attn.wv(x), "B L (H D) -> B H L D", H=attn.kvheads)
+    project = getattr(attn, "project_lllite_qkv", None)
+    if project is None:
+        q, k, v = attn.wq(x), attn.wk(x), attn.wv(x)
+    else:
+        with comfy.model_prefetch.pause_malloc_graph():
+            q, k, v = project(x, transformer_options)
+    q = rearrange(q, "B L (H D) -> B H L D", H=attn.heads)
+    k = rearrange(k, "B L (H D) -> B H L D", H=attn.kvheads)
+    v = rearrange(v, "B L (H D) -> B H L D", H=attn.kvheads)
     gate = attn.gate(x)
     q, k = attn.qknorm(q, k)
     if freqs is not None:
@@ -93,8 +101,9 @@ def _nag_block(
 
     pos_pre = (1 + prescale) * block.prenorm(positive) + preshift
     neg_pre = (1 + prescale) * block.prenorm(negative) + preshift
+    negative_options = {**transformer_options, "img_slice": [neg_len, neg_len + image.shape[1]]}
     pos_raw, pos_gate = _raw_attention(block.attn, pos_pre, positive_freqs, transformer_options)
-    neg_raw, neg_gate = _raw_attention(block.attn, neg_pre, negative_freqs, transformer_options)
+    neg_raw, neg_gate = _raw_attention(block.attn, neg_pre, negative_freqs, negative_options)
 
     pos_image_raw = pos_raw[:, pos_len:]
     neg_image_raw = neg_raw[:, neg_len:]
@@ -462,7 +471,6 @@ def krea2_nag_wrapper(executor, *args, state: Krea2NAGState, **kwargs):
     if len(args) < 3:
         raise RuntimeError("Krea2 NAG encountered an unexpected diffusion-model signature.")
 
-    x, timesteps, context = args[:3]
     transformer_options = kwargs.get("transformer_options")
     if transformer_options is None:
         transformer_options = next(
@@ -472,29 +480,22 @@ def krea2_nag_wrapper(executor, *args, state: Krea2NAGState, **kwargs):
     if not _nag_is_active(transformer_options, state):
         return executor(*args, **kwargs)
 
-    cond_or_uncond = transformer_options.get("cond_or_uncond", [0])
-    if any(branch != 0 for branch in cond_or_uncond):
-        raise RuntimeError(
-            "Krea2 NAG currently requires CFG 1.0 (positive branch only). "
-            "A mixed CFG batch would violate NAG's shared-image-query requirement."
+    def forward(x, timesteps, context, attention_mask=None, ref_latents=None,
+                transformer_options=None, **kwargs):
+        options = transformer_options or {}
+        if any(branch != 0 for branch in options.get("cond_or_uncond", [0])):
+            raise RuntimeError(
+                "Krea2 NAG currently requires CFG 1.0 (positive branch only). "
+                "A mixed CFG batch would violate NAG's shared-image-query requirement."
+            )
+        if ref_latents:
+            raise RuntimeError("Krea2 NAG v1 does not yet support reference latents/Krea2Edit.")
+        return krea2_nag_forward(
+            executor.class_obj, x, timesteps, context, state.negative_context,
+            options, state.phi, state.tau, state.alpha,
         )
 
-    ref_latents = kwargs.get("ref_latents")
-    if ref_latents is None and len(args) >= 5 and not isinstance(args[4], dict):
-        ref_latents = args[4]
-    if ref_latents:
-        raise RuntimeError(
-            "Krea2 NAG v1 does not yet support reference latents/Krea2Edit."
-        )
-
-    return krea2_nag_forward(
-        executor.class_obj,
-        x,
-        timesteps,
-        context,
-        state.negative_context,
-        transformer_options,
-        state.phi,
-        state.tau,
-        state.alpha,
-    )
+    # Replace the native forward while retaining pending wrappers such as RGB conditioning.
+    return WrapperExecutor.new_class_executor(
+        forward, executor.class_obj, executor.wrappers, idx=executor.idx + 1
+    ).execute(*args, **kwargs)
